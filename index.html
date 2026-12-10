@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Campus Transport Fee Payment System</title>
+<style>
+body{font:15px system-ui,sans-serif;margin:0;background:#f4f3fb;color:#1c1840}#app{max-width:760px;margin:0 auto;padding:16px}
+.card{background:#fff;border:1px solid #d9d6f0;border-radius:10px;padding:14px;margin:10px 0}input,select,textarea{display:block;width:100%;box-sizing:border-box;margin:6px 0;padding:8px;border:1px solid #bbb;border-radius:6px;font:inherit}
+select{display:inline-block;width:auto;max-width:100%}button{background:#5b40d6;color:#fff;border:0;border-radius:6px;padding:8px 14px;cursor:pointer;font:inherit}button.on{background:#1c1840}button.link{background:none;color:#5b40d6;padding:0;text-decoration:underline}
+table{width:100%;border-collapse:collapse;background:#fff}td{border-bottom:1px solid #eee;padding:6px}.stats{display:flex;gap:8px;flex-wrap:wrap}.stats div{flex:1;background:#fff;border-radius:8px;padding:10px;min-width:110px}.stats b{display:block;font-size:18px}
+.note{color:#b3261e}.warn{background:#fff3cd;padding:10px;border-radius:6px}.hint,small{color:#666}.result{padding:14px;border-radius:8px;margin-top:10px;color:#fff}.good{background:#1b8a4b}.bad{background:#c8372d}.nav{text-align:right}
+@media print{button,.nav{display:none}}
+</style></head>
+<body><div id="app">Loading...</div>
+<script>
+// Small helpers: errors, dates (UTC days), CSV, simulation clock.
+(function(TF){
+class AppError extends Error{constructor(code,msg){super(msg||code);this.code=code}}
+TF.AppError=AppError;
+TF.day=ms=>Math.floor(ms/864e5);
+TF.date=s=>Date.parse(s+'T00:00:00Z');
+TF.fmt=ms=>new Date(ms).toISOString().slice(0,10);
+TF.pad=(n,w=5)=>String(n).padStart(w,'0');
+TF.csv=rows=>rows.map(r=>r.map(c=>'"'+String(c).replace(/"/g,'""')+'"').join(',')).join('\n');
+TF.makeClock=function(fixed){let off=0;return{now:()=>fixed!=null?fixed:Date.now()+off,set(t){fixed=t},clear(){fixed=null},advance(ms){if(fixed!=null)fixed+=ms;else off+=ms}}};
+TF.svc={};
+})(globalThis.TF=globalThis.TF||{});
+
+// Synchronous SHA-256 / HMAC-SHA256 (works on file:// pages and in Node).
+(function(TF){
+const P=[];for(let n=2;P.length<64;n++)if(P.every(p=>n%p))P.push(n);
+const K=P.map(p=>Math.floor((Math.cbrt(p)%1)*4294967296)),H0=P.slice(0,8).map(p=>Math.floor((Math.sqrt(p)%1)*4294967296));
+const rr=(x,k)=>(x>>>k)|(x<<(32-k));
+function sha(bytes){const H=H0.slice(),l=bytes.length,n=((l+9+63)>>6)<<6,m=new Uint8Array(n);m.set(bytes);m[l]=128;
+ const dv=new DataView(m.buffer);dv.setUint32(n-4,(l*8)>>>0);dv.setUint32(n-8,Math.floor(l/536870912));
+ const w=new Uint32Array(64);
+ for(let o=0;o<n;o+=64){for(let i=0;i<16;i++)w[i]=dv.getUint32(o+i*4);
+  for(let i=16;i<64;i++){const a=w[i-15],b=w[i-2];w[i]=w[i-16]+(rr(a,7)^rr(a,18)^(a>>>3))+w[i-7]+(rr(b,17)^rr(b,19)^(b>>>10))}
+  let[a,b,c,d,e,f,g,h]=H;
+  for(let i=0;i<64;i++){const t1=h+(rr(e,6)^rr(e,11)^rr(e,25))+((e&f)^(~e&g))+K[i]+w[i],t2=(rr(a,2)^rr(a,13)^rr(a,22))+((a&b)^(a&c)^(b&c));h=g;g=f;f=e;e=(d+t1)|0;d=c;c=b;b=a;a=(t1+t2)|0}
+  [a,b,c,d,e,f,g,h].forEach((v,i)=>H[i]=(H[i]+v)|0)}
+ const out=new Uint8Array(32),ov=new DataView(out.buffer);H.forEach((v,i)=>ov.setUint32(i*4,v>>>0));return out}
+const enc=s=>new TextEncoder().encode(s),hex=b=>[...b].map(x=>x.toString(16).padStart(2,'0')).join('');
+function hmac(key,msg){let k=enc(key);if(k.length>64)k=sha(k);const m=enc(msg),i=new Uint8Array(64+m.length),o=new Uint8Array(96);
+ for(let j=0;j<64;j++){const kb=k[j]||0;i[j]=kb^54;o[j]=kb^92}i.set(m,64);o.set(sha(i),64);return hex(sha(o))}
+TF.sha256=s=>hex(sha(enc(s)));TF.hmac=hmac;
+TF.eq=(a,b)=>{if(a.length!==b.length)return false;let r=0;for(let i=0;i<a.length;i++)r|=a.charCodeAt(i)^b.charCodeAt(i);return r===0};
+TF.randHex=n=>Array.from({length:n},()=>Math.floor(Math.random()*16).toString(16)).join('');
+TF.hashPassword=(pw,salt)=>{let h=TF.sha256(salt+pw);for(let i=1;i<1000;i++)h=TF.sha256(h+salt);return h};
+})(globalThis.TF=globalThis.TF||{});
+
+// Tiny transactional document store on localStorage. tx(): every change is journaled
+// with an undo step; if the function throws, undo steps run in reverse (atomicity).
+(function(TF){
+class Store{
+ constructor(key,ls){this.key=key;this.ls=ls||null;this.j=null;try{this.d=JSON.parse((ls&&ls.getItem(key))||'{}')}catch(e){this.d={}}}
+ save(){if(this.ls)try{this.ls.setItem(this.key,JSON.stringify(this.d))}catch(e){}}
+ col(c){return this.d[c]||(this.d[c]=[])}
+ _u(undo){if(this.j)this.j.push(undo);else this.save()}
+ tx(fn){if(this.j)return fn();this.j=[];
+  try{const r=fn();if(r&&typeof r.then==='function')throw new TF.AppError('ASYNC_TX','Transactions must be synchronous');this.j=null;this.save();return r}
+  catch(e){const j=this.j||[];this.j=null;for(let i=j.length-1;i>=0;i--)j[i]();throw e}}
+ insert(c,o){o.id=o.id||c.slice(0,3)+'_'+(this.d.__n=(this.d.__n||0)+1);const a=this.col(c);a.push(o);this._u(()=>{a.splice(a.indexOf(o),1)});return o}
+ get(c,id){return this.col(c).find(x=>x.id===id)}
+ find(c,f){return this.col(c).find(f)}
+ filter(c,f){return this.col(c).filter(f||(()=>true))}
+ update(c,id,p){const o=this.get(c,id);if(!o)throw new TF.AppError('NOT_FOUND',c+' '+id);const old={};for(const k in p)old[k]=o[k];Object.assign(o,p);this._u(()=>Object.assign(o,old));return o}
+ remove(c,id){const a=this.col(c),i=a.findIndex(x=>x.id===id);if(i<0)return;const[o]=a.splice(i,1);this._u(()=>a.splice(i,0,o))}
+ replaceAll(d){this.d=d;this.save()}
+}
+TF.Store=Store;
+})(globalThis.TF=globalThis.TF||{});
+
+// PayFake sandbox: a simulated bank with its OWN storage. Idempotent charges, delayed
+// settlement, signed webhooks, refunds. mode = success|decline|timeout_capture|timeout_reverse|lost
+(function(TF){
+class Gateway{
+ constructor(s,clock,secret){this.s=s;this.clock=clock;this.secret=secret;this.latency=0}
+ _acct(id){return this.s.find('accounts',a=>a.id===id)||this.s.insert('accounts',{id,balance:150000})}
+ balance(id){return this._acct(id).balance}
+ _move(id,d){const a=this._acct(id);this.s.update('accounts',id,{balance:a.balance+d})}
+ _hook(type,c){const payload=JSON.stringify({type,data:{key:c.merchantKey,chargeId:c.id,amount:c.amount}});this.s.insert('outbox',{payload,sig:TF.hmac(this.secret,payload)})}
+ verify(w){return !!w&&typeof w.payload==='string'&&TF.eq(TF.hmac(this.secret,w.payload),String(w.sig||''))}
+ async charge({idempotencyKey:k,payerId,amount,mode='success'}){
+  const ms=typeof this.latency==='function'?this.latency():this.latency;
+  await new Promise(r=>ms?setTimeout(r,ms):r());
+  let res,timeout=false;
+  this.s.tx(()=>{
+   const ex=this.s.find('charges',c=>c.merchantKey===k);
+   if(ex){res={status:ex.status==='held'?'pending':ex.status,chargeId:ex.id,amount:ex.amount,replay:true};return}  // same key -> same charge, no new debit
+   if(mode==='lost'){timeout=true;return}   // request never reached the bank
+   const c={id:'ch_'+TF.sha256(k).slice(0,12),merchantKey:k,payerId,amount,status:'captured',refunded:0};
+   if(mode==='decline'||this.balance(payerId)<amount){c.status='declined';this.s.insert('charges',c);res={status:'declined',chargeId:c.id,amount};return}
+   this._move(payerId,-amount);
+   if(mode==='timeout_capture'||mode==='timeout_reverse'){c.status='held';this.s.insert('charges',c);
+    this.s.insert('scheduled',{chargeId:c.id,at:this.clock.now()+20000,action:mode==='timeout_capture'?'capture':'reverse'});timeout=true;return}
+   this.s.insert('charges',c);this._hook('charge.succeeded',c);res={status:'captured',chargeId:c.id,amount}
+  });
+  if(timeout)throw new TF.AppError('GATEWAY_TIMEOUT','Payment service timed out');
+  return res}
+ tick(){const now=this.clock.now();this.s.tx(()=>{for(const sc of this.s.filter('scheduled',x=>x.at<=now)){
+  const c=this.s.get('charges',sc.chargeId);this.s.remove('scheduled',sc.id);if(c.status!=='held')continue;
+  if(sc.action==='capture'){this.s.update('charges',c.id,{status:'captured'});this._hook('charge.succeeded',c)}
+  else{this.s.update('charges',c.id,{status:'reversed'});this._move(c.payerId,c.amount);this._hook('charge.reversed',c)}}})}
+ pullWebhooks(){const o=this.s.filter('outbox');this.s.tx(()=>o.forEach(x=>this.s.remove('outbox',x.id)));return o}
+ query(k){const c=this.s.find('charges',x=>x.merchantKey===k);if(!c)return{status:'not_found'};return{status:c.status==='held'?'pending':c.status,chargeId:c.id,amount:c.amount}}
+ refund(id,amt){const c=this.s.get('charges',id);if(!c||c.refunded+amt>c.amount)throw new TF.AppError('BAD_REFUND','Invalid refund');
+  this.s.tx(()=>{this._move(c.payerId,amt);this.s.update('charges',id,{refunded:c.refunded+amt,status:c.refunded+amt>=c.amount?'refunded':c.status})});return{ok:true}}
+ payout(payerId,amt){this._move(payerId,amt)}
+}
+TF.Gateway=Gateway;
+})(globalThis.TF=globalThis.TF||{});
+
+// Sign-up, login, salted password hashing, login rate limit (5 failures / 15 min -> 15 min lock).
+(function(TF){TF.svc.auth=app=>{const db=app.db,E=TF.AppError,LOCK=15*60000;
+ const norm=(r,id)=>r==='student'?String(id||'').trim().toUpperCase():String(id||'').trim().toLowerCase();
+ const safe=u=>{const{salt,hash,...x}=u;return x};
+ const make=(loginId,pw,o)=>{const salt=TF.randHex(16);return db.insert('users',{loginId,salt,hash:TF.hashPassword(pw,salt),...o})};
+ return{make,safe,
+  register({loginId,name,email,phone,password}){loginId=norm('student',loginId);
+   if(!/^\d{2}K-\d{4}$/.test(loginId))throw new E('BAD_ROLL','Roll number must look like 24K-1234');
+   if(!name||!/^\S+@\S+$/.test(email||''))throw new E('BAD_INPUT','Name and a valid email are required');
+   if(!password||password.length<8||!/[A-Za-z]/.test(password)||!/\d/.test(password))throw new E('WEAK_PASSWORD','Password needs 8+ characters with a letter and a digit');
+   if(db.find('users',u=>u.loginId===loginId))throw new E('DUPLICATE','This roll number already exists');
+   const u=make(loginId,password,{role:'student',name,email,phone:phone||''});app.audit(loginId,'register',{});return safe(u)},
+  login(role,id,pw){const lid=norm(role,id),key=role+':'+lid,now=app.now();let a=db.find('loginAttempts',x=>x.id===key);
+   if(a&&a.lockedUntil>now)throw new E('LOCKED','Too many failed attempts. Please try again in 15 minutes.');
+   const u=db.find('users',x=>x.loginId===lid&&x.role===role);
+   const h=TF.hashPassword(pw||'',u?u.salt:'0000000000000000');   // hash even for unknown IDs (no timing leak)
+   if(u&&TF.eq(h,u.hash)){if(a)db.remove('loginAttempts',a.id);app.audit(lid,'login',{});return safe(u)}
+   if(!a)a=db.insert('loginAttempts',{id:key,failures:0,firstAt:now,lockedUntil:0});
+   else if(now-a.firstAt>LOCK)a=db.update('loginAttempts',key,{failures:0,firstAt:now,lockedUntil:0});
+   const f=a.failures+1;db.update('loginAttempts',key,{failures:f,lockedUntil:f>=5?now+LOCK:0});app.audit(lid,'login.failed',{});
+   throw f>=5?new E('LOCKED','Too many failed attempts. Please try again in 15 minutes.'):new E('BAD_LOGIN','Invalid roll number or password.')}}};
+})(globalThis.TF=globalThis.TF||{});
+
+// Settings, routes, route choice, late-fee rule, fee quotes (fee lock for 15 minutes).
+(function(TF){TF.svc.catalog=app=>{const db=app.db,E=TF.AppError,S=()=>db.d.settings,TTL=15*60000,IN=['processing','pending_confirmation'];
+ const ruleText=r=>({none:'No late fee.',flat:`Rs ${r.amount} once the due date has passed${r.graceDays?` after a ${r.graceDays}-day grace period`:''}.`,
+  perday:`Rs ${r.amount} for each day late${r.cap?`, capped at Rs ${r.cap}`:''}.`,percent:`${r.amount}% of the fee once the due date has passed.`}[r.type]);
+ function lateFeeFor(fee,now=app.now()){const r=S().lateFee,d=TF.day(now)-TF.day(TF.date(S().dueDate))-(r.graceDays||0);
+  if(d<=0||r.type==='none')return{amount:0,days:0};
+  let a=r.type==='flat'?r.amount:r.type==='percent'?Math.round(fee*r.amount/100):r.amount*d;
+  if(r.type==='perday'&&r.cap)a=Math.min(a,r.cap);return{amount:a,days:d}}
+ const enrollment=u=>db.find('enrollments',e=>e.studentId===u.id&&e.semester===S().semesterCode);
+ return{lateFeeFor,ruleText,enrollment,
+  updateSettings(o,p){app.requireRole(o,'office');Object.assign(db.d.settings,p);db.save();app.audit(o.loginId,'settings',p)},
+  saveRoute(o,{id,code,name,fee,active=true}){app.requireRole(o,'office');return db.tx(()=>{
+   if(id){const r=db.get('routes',id);if(fee!==r.fee){db.insert('feeHistory',{routeId:id,oldFee:r.fee,newFee:fee,at:app.now(),by:o.loginId});app.audit(o.loginId,'fee.change',{code:r.code,from:r.fee,to:fee})}
+    return db.update('routes',id,{name,fee,active,feeVersion:(r.feeVersion||1)+(fee!==r.fee?1:0)})}
+   return db.insert('routes',{code,name,fee,active,feeVersion:1,stops:[]})})},
+  selectRoute(u,routeId,stopId){app.requireRole(u,'student');const r=db.get('routes',routeId);
+   if(!r||!r.active)throw new E('NO_ROUTE','Route not available');if(!r.stops.some(s=>s.id===stopId))throw new E('NO_STOP','Choose a pickup stop');
+   const e=enrollment(u);if(e&&e.status==='active')throw new E('PAID','Fee already paid. Use route change.');
+   if(db.find('payments',p=>p.studentId===u.id&&IN.includes(p.status)))throw new E('IN_FLIGHT','A payment is in progress');
+   return e?db.update('enrollments',e.id,{routeId,stopId,status:'unpaid'}):db.insert('enrollments',{studentId:u.id,semester:S().semesterCode,routeId,stopId,status:'unpaid'})},
+  preview(u){const e=enrollment(u),r=db.get('routes',e.routeId),lf=lateFeeFor(r.fee);return{route:r.code+' '+r.name,baseFee:r.fee,lateFee:lf.amount,total:r.fee+lf.amount,rule:ruleText(S().lateFee)}},
+  getQuote(u){app.requireRole(u,'student');return db.tx(()=>{const e=enrollment(u);if(!e||e.status!=='unpaid')throw new E('NO_ENROLLMENT','Choose a route first (or the fee is already paid)');
+   const open=db.find('invoices',i=>i.enrollmentId===e.id&&i.type==='semester'&&i.status==='open');
+   if(open&&open.routeId===e.routeId&&(open.lockedBy||open.expiresAt>app.now()))return open;   // fee lock
+   if(open)db.update('invoices',open.id,{status:'expired'});
+   const r=db.get('routes',e.routeId),lf=lateFeeFor(r.fee);
+   return db.insert('invoices',{no:'INV-'+TF.pad(app.next('inv')),type:'semester',studentId:u.id,enrollmentId:e.id,routeId:r.id,stopId:e.stopId,baseFee:r.fee,lateFee:lf.amount,daysLate:lf.days,total:r.fee+lf.amount,feeVersion:r.feeVersion,createdAt:app.now(),expiresAt:app.now()+TTL,status:'open',lockedBy:null})})}}};
+})(globalThis.TF=globalThis.TF||{});
+
+// Constraint A: never charge twice, never mark paid without captured money.
+(function(TF){TF.svc.payments=app=>{const db=app.db,gw=app.gw,E=TF.AppError,IN=['processing','pending_confirmation'];
+ const setS=(id,s,note)=>{const p=db.get('payments',id);db.update('payments',id,{status:s,history:[...(p.history||[]),{at:app.now(),s,note}]});app.audit('system','payment.'+s,{payment:p.no})};
+ const unlock=p=>{const i=db.get('invoices',p.invoiceId);if(i.lockedBy===p.id)db.update('invoices',i.id,{lockedBy:null})};
+ function finalize(id,amount,chargeId){const p=db.get('payments',id),inv=db.get('invoices',p.invoiceId);db.update('payments',id,{chargeId});
+  if(inv.status==='paid'&&inv.paidBy!==id){setS(id,'duplicate','capture for an already-settled fee: refunding');gw.refund(chargeId,amount);db.update('payments',id,{refundedAmount:amount});return}   // rule 6: safety net
+  if(amount!==inv.total){setS(id,'needs_review','captured amount differs from invoice');return}
+  setS(id,'succeeded','captured');db.update('invoices',inv.id,{status:'paid',paidBy:id,lockedBy:null});
+  const rc=db.insert('receipts',{no:'RCPT-'+db.d.settings.semesterCode+'-'+TF.pad(app.next('rcpt')),paymentId:id,invoiceId:inv.id,studentId:p.studentId,baseFee:inv.baseFee,lateFee:inv.lateFee,amount,method:p.method,chargeId,issuedAt:app.now()});
+  if(inv.type==='semester'){const e=db.update('enrollments',inv.enrollmentId,{status:'active',feeBasis:inv.baseFee,paidAt:app.now()});db.update('receipts',rc.id,{passId:app.passes.issue(e).id})}
+  else app.passes.changes.complete(inv.routeChangeId);
+  db.update('payments',id,{receiptId:rc.id})}
+ function settle(id,g,amount,chargeId){return db.tx(()=>{const p=db.get('payments',id),open=IN.includes(p.status);
+  if(g==='captured'&&!['succeeded','duplicate','refunded','needs_review'].includes(p.status))finalize(id,amount,chargeId);
+  else if(open&&(g==='reversed'||g==='declined')){setS(id,g==='reversed'?'reversed':'failed',g);unlock(p)}
+  else if(open&&g==='pending'&&p.status==='processing')setS(id,'pending_confirmation','awaiting bank');
+  else if(open&&g==='not_found'&&app.now()-p.startedAt>60000){setS(id,'failed','bank never received the request');unlock(p)}
+  const s=db.get('payments',id).status;return{payment:db.get('payments',id),outcome:s==='pending_confirmation'?'pending':s}})}
+ const reconcile=id=>{const p=db.get('payments',id),q=gw.query(p.idempotencyKey);return settle(id,q.status,q.amount,q.chargeId)};
+ return{reconcile,settle,
+  async pay(user,{invoiceId,method='card',payerRef='4242',mode}){app.requireRole(user,'student');
+   const start=db.tx(()=>{const inv=db.get('invoices',invoiceId);if(!inv||inv.studentId!==user.id)throw new E('NO_INVOICE','Invoice not found');
+    if(inv.status==='paid')throw new E('ALREADY_PAID','Already paid');
+    const ex=db.find('payments',p=>p.invoiceId===inv.id&&(IN.includes(p.status)||p.status==='succeeded'));
+    if(ex)return{dup:true,payment:ex};   // double click / second tab: same payment back, no new charge
+    if(inv.expiresAt<=app.now())throw new E('QUOTE_EXPIRED','This quote has expired. Please start again.');
+    const attempt=db.filter('payments',p=>p.invoiceId===inv.id).length+1;
+    const p=db.insert('payments',{no:'PAY-'+TF.pad(app.next('pay'),6),invoiceId:inv.id,studentId:user.id,amount:inv.total,method,payerRef:String(payerRef).slice(-4),idempotencyKey:inv.id+'-A'+attempt,status:'processing',startedAt:app.now(),history:[]});
+    db.update('invoices',inv.id,{lockedBy:p.id});return{payment:p}});   // reserve BEFORE calling the bank
+   if(start.dup)return{payment:start.payment,outcome:'duplicate'};
+   const p0=start.payment;let res;
+   try{res=await gw.charge({idempotencyKey:p0.idempotencyKey,payerId:user.loginId,amount:p0.amount,mode})}
+   catch(e){if(e.code==='GATEWAY_TIMEOUT'){db.tx(()=>{if(db.get('payments',p0.id).status==='processing')setS(p0.id,'pending_confirmation','timeout: waiting for bank confirmation')});return{payment:db.get('payments',p0.id),outcome:'pending'}}throw e}   // timeout = unknown, not failed
+   return settle(p0.id,res.status,res.amount,res.chargeId)},
+  handleWebhook(w){if(!gw.verify(w))return{ignored:true};const ev=JSON.parse(w.payload),d=ev.data,p=db.find('payments',x=>x.idempotencyKey===d.key);if(!p)return{ignored:true};
+   return settle(p.id,ev.type==='charge.succeeded'?'captured':'reversed',d.amount,d.chargeId)},
+  reconcileStale(){const now=app.now();db.filter('payments',p=>p.status==='pending_confirmation'||(p.status==='processing'&&now-p.startedAt>60000)).forEach(p=>{
+   if(now-(p.lastCheck||0)>=15000){db.update('payments',p.id,{lastCheck:now});reconcile(p.id)}})},
+  verify(o,id){app.requireRole(o,'office');const p=db.get('payments',id),q=gw.query(p.idempotencyKey);const ok=q.status==='captured'&&q.amount===p.amount&&q.chargeId===p.chargeId;
+   db.update('payments',id,{verifiedAt:ok?app.now():null,flagged:!ok});app.audit(o.loginId,'payment.verify',{no:p.no,ok});return ok},
+  refundEnrollment(o,enrId,reason='office refund'){app.requireRole(o,'office');return db.tx(()=>{const enr=db.get('enrollments',enrId);
+   const p=db.find('payments',x=>x.studentId===enr.studentId&&x.status==='succeeded'&&db.get('invoices',x.invoiceId).type==='semester');
+   if(!p)throw new E('NO_PAYMENT','No payment to refund');gw.refund(p.chargeId,p.amount);setS(p.id,'refunded',reason);db.update('payments',p.id,{refundedAmount:p.amount});
+   db.filter('passes',x=>x.enrollmentId===enrId&&x.status==='active').forEach(x=>app.passes.revoke(x.id,'REFUNDED'));
+   db.update('enrollments',enrId,{status:'refunded'});app.audit(o.loginId,'refund',{no:p.no,amount:p.amount,reason})})},
+  processRefundRequest(o,id){app.requireRole(o,'office');return db.tx(()=>{const r=db.get('refundRequests',id),u=db.get('users',r.studentId);
+   gw.payout(u.loginId,r.amount);db.update('refundRequests',id,{status:'paid',paidAt:app.now()});app.audit(o.loginId,'refund.credit',{amount:r.amount})})}}};
+})(globalThis.TF=globalThis.TF||{});
+
+// Signed bus passes (TFP1.<payload>.<sig>), on-bus validation, rider reports, route change (constraint B).
+(function(TF){TF.svc.passes=app=>{const db=app.db,E=TF.AppError,S=()=>db.d.settings;
+ const b64=s=>btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''),unb64=s=>atob(s.replace(/-/g,'+').replace(/_/g,'/'));
+ const totalDays=()=>TF.day(TF.date(S().endDate))-TF.day(TF.date(S().startDate))+1;
+ const sig=pl=>TF.hmac(app.secrets.pass,pl).slice(0,32);   // first 128 bits
+ function issue(enr){const u=db.get('users',enr.studentId),sem=S().semesterCode;
+  const p=db.insert('passes',{serial:'P-'+sem.replace('-','')+'-'+TF.pad(app.next('pass')),studentId:u.id,roll:u.loginId,enrollmentId:enr.id,routeId:enr.routeId,stopId:enr.stopId,semester:sem,validFrom:TF.date(S().startDate),validTo:TF.date(S().endDate)+864e5-1,status:'active'});
+  const pl=b64(JSON.stringify({pid:p.id,sn:p.serial,sid:p.studentId,roll:p.roll,rt:p.routeId,sem,vt:p.validTo}));
+  db.update('passes',p.id,{token:'TFP1.'+pl+'.'+sig(pl)});app.audit('system','pass.issue',{serial:p.serial});return p}
+ const revoke=(id,reason)=>{db.update('passes',id,{status:'revoked',revokeReason:reason});app.audit('system','pass.revoke',{id,reason})};
+ const WHY={ROUTE_CHANGED:'This pass was replaced after a route change.',REFUNDED:'This pass was cancelled after a refund.'};
+ function validate(token,busRef,staff){const out=(valid,code,reason,pass)=>{db.insert('scans',{at:app.now(),busId:busRef,code,valid,staffId:staff&&staff.id,passId:pass&&pass.id});return{valid,code,reason,pass}};
+  const t=String(token||'').split('.');if(t.length!==3||t[0]!=='TFP1')return out(false,'FORMAT','Not a valid pass');
+  if(!TF.eq(sig(t[1]),t[2]))return out(false,'FORGED','Fake or altered pass');
+  let pl;try{pl=JSON.parse(unb64(t[1]))}catch(e){return out(false,'FORMAT','Not a valid pass')}
+  const p=db.get('passes',pl.pid);if(!p||p.serial!==pl.sn)return out(false,'UNKNOWN','Pass not found in records');
+  if(p.status==='revoked')return out(false,'REVOKED',WHY[p.revokeReason]||'Pass revoked',p);
+  if(p.semester!==S().semesterCode)return out(false,'OTHER_SEMESTER','Pass is for another semester',p);
+  const now=app.now();if(now>p.validTo)return out(false,'EXPIRED','This pass expired on '+TF.fmt(p.validTo)+'.',p);
+  if(now<p.validFrom)return out(false,'NOT_YET','Pass is not valid yet',p);
+  const bus=db.find('buses',b=>b.id===busRef||b.number===busRef);
+  if(bus&&bus.routeId!==p.routeId){const pr=db.get('routes',p.routeId),br=db.get('routes',bus.routeId);return out(false,'WRONG_ROUTE',`Pass is for ${pr.code} ${pr.name}, but bus ${bus.number} serves ${br.code} ${br.name}.`,p)}
+  return out(true,'VALID','Valid pass',p)}
+ const changes={
+  quote(u,routeId,stopId){const enr=db.find('enrollments',e=>e.studentId===u.id&&e.semester===S().semesterCode&&e.status==='active');if(!enr)throw new E('NOT_PAID','Pay the semester fee first');
+   const nr=db.get('routes',routeId);if(!nr||!nr.active||!nr.stops.some(s=>s.id===stopId))throw new E('NO_ROUTE','Choose a valid route and stop');
+   const total=totalDays(),rem=TF.day(TF.date(S().endDate))-TF.day(app.now())+1;if(rem<=0)throw new E('SEM_ENDED','Semester has ended');
+   const credit=Math.round(enr.feeBasis*rem/total),charge=Math.round(nr.fee*rem/total);
+   return{enrollmentId:enr.id,routeId,stopId,totalDays:total,remainingDays:rem,credit,charge,difference:charge-credit,newFee:nr.fee}},
+  request(u,routeId,stopId){app.requireRole(u,'student');return db.tx(()=>{const q=changes.quote(u,routeId,stopId),enr=db.get('enrollments',q.enrollmentId);
+   db.filter('invoices',i=>i.enrollmentId===enr.id&&i.type==='route_change'&&i.status==='open'&&!i.lockedBy).forEach(i=>db.update('invoices',i.id,{status:'void'}));
+   const rc=db.insert('routeChanges',{studentId:u.id,enrollmentId:enr.id,fromRouteId:enr.routeId,toRouteId:routeId,stopId,...q,status:'pending',at:app.now()});
+   if(q.difference>0){const inv=db.insert('invoices',{no:'INV-'+TF.pad(app.next('inv')),type:'route_change',studentId:u.id,enrollmentId:enr.id,routeId,stopId,baseFee:q.difference,lateFee:0,total:q.difference,createdAt:app.now(),expiresAt:app.now()+15*60000,status:'open',lockedBy:null,routeChangeId:rc.id});return{rc,invoice:inv}}
+   changes.complete(rc.id);if(q.difference<0)db.insert('refundRequests',{studentId:u.id,routeChangeId:rc.id,amount:-q.difference,reason:'Route change credit',status:'pending'});return{rc}})},
+  complete(rcId){return db.tx(()=>{const rc=db.get('routeChanges',rcId);if(rc.status==='done')return;
+   db.filter('passes',p=>p.enrollmentId===rc.enrollmentId&&p.status==='active').forEach(p=>revoke(p.id,'ROUTE_CHANGED'));
+   const enr=db.update('enrollments',rc.enrollmentId,{routeId:rc.toRouteId,stopId:rc.stopId,feeBasis:rc.newFee});
+   const np=issue(enr);db.update('routeChanges',rcId,{status:'done',newPassId:np.id});app.audit('system','route.change',{rc:rcId,diff:rc.difference})})}};
+ return{issue,revoke,validate,changes,
+  reportViolation(staff,{busId,rollNo,reason,notes}){app.requireRole(staff,'staff');const st=db.find('users',x=>x.loginId===String(rollNo||'').toUpperCase());
+   return db.insert('violations',{busId,staffId:staff.id,rollNo,studentId:st&&st.id,reason,notes,status:'open',at:app.now()})}}};
+})(globalThis.TF=globalThis.TF||{});
+
+// Office reports: route roster, defaulters, collection summary.
+(function(TF){TF.svc.reports=app=>{const db=app.db;
+ return{
+  roster(routeId){return db.filter('enrollments',e=>e.routeId===routeId&&e.semester===db.d.settings.semesterCode).map(e=>{const u=db.get('users',e.studentId),p=db.find('passes',x=>x.enrollmentId===e.id&&x.status==='active'),
+   pend=db.find('payments',x=>x.studentId===e.studentId&&x.status==='pending_confirmation');
+   return{rollNo:u.loginId,name:u.name,stopId:e.stopId,status:e.status==='active'?'paid':pend?'pending':e.status==='refunded'?'refunded':'unpaid',pass:p?p.serial:''}})},
+  defaulters(){const due=TF.date(db.d.settings.dueDate)+864e5-1;if(app.now()<=due)return[];
+   return db.filter('enrollments',e=>e.status==='unpaid'&&e.semester===db.d.settings.semesterCode).map(e=>{const u=db.get('users',e.studentId),r=db.get('routes',e.routeId);
+    return{rollNo:u.loginId,name:u.name,route:r.code,fee:r.fee,lateFee:app.catalog.lateFeeFor(r.fee).amount}})},
+  collection(){const ps=db.filter('payments',p=>['succeeded','refunded'].includes(p.status)),gross=ps.reduce((s,p)=>s+p.amount,0),
+   refunded=ps.reduce((s,p)=>s+(p.refundedAmount||0),0)+db.filter('refundRequests',r=>r.status==='paid').reduce((s,r)=>s+r.amount,0);
+   const byRoute={};ps.forEach(p=>{const c=db.get('routes',db.get('invoices',p.invoiceId).routeId).code;byRoute[c]=(byRoute[c]||0)+p.amount-(p.refundedAmount||0)});
+   return{gross,refunded,net:gross-refunded,byRoute}},
+  summary(){const en=db.filter('enrollments',e=>e.semester===db.d.settings.semesterCode);
+   return{net:this.collection().net,paid:en.filter(e=>e.status==='active').length,enrolled:en.length,awaiting:db.filter('payments',p=>p.status==='pending_confirmation').length,refundRequests:db.filter('refundRequests',r=>r.status==='pending').length}}}};
+})(globalThis.TF=globalThis.TF||{});
+
+// Wires everything together: services, audit log, background tick, backup/restore, demo data.
+(function(TF){
+TF.createApp=function(o={}){const E=TF.AppError;
+ const app={clock:o.clock||TF.makeClock(),ls:o.ls===undefined?(typeof localStorage!=='undefined'?localStorage:null):o.ls};
+ app.now=()=>app.clock.now();
+ const db=app.db=new TF.Store(o.key||'tfps.db.v1',app.ls);
+ if(!db.d.secrets)db.d.secrets={pass:TF.randHex(32),hook:TF.randHex(32)};
+ app.secrets=db.d.secrets;
+ app.gw=new TF.Gateway(new TF.Store(o.gwKey||'tfps.gateway.v1',app.ls),app.clock,app.secrets.hook);
+ app.next=k=>{const s=db.d.seq=db.d.seq||{};return s[k]=(s[k]||0)+1};
+ app.audit=(actor,action,details)=>{db.insert('audit',{at:app.now(),actor,action,details})};   // never log passwords / card numbers
+ app.requireRole=(u,...roles)=>{if(!u||!roles.includes(u.role))throw new E('FORBIDDEN','You are not allowed to do this')};
+ for(const k of['auth','catalog','passes','payments','reports'])app[k]=TF.svc[k](app);
+ app.tick=()=>{app.gw.tick();let n=0;for(const w of app.gw.pullWebhooks()){app.payments.handleWebhook(w);n++}app.payments.reconcileStale();return n};
+ app.exportBackup=u=>{app.requireRole(u,'office');return JSON.stringify({v:1,db:db.d,gw:app.gw.s.d})};
+ app.importBackup=(u,text)=>{app.requireRole(u,'office');let b;try{b=JSON.parse(text)}catch(e){throw new E('BAD_BACKUP','Backup file is damaged')}
+  if(!b||b.v!==1||!b.db||!b.db.settings||!Array.isArray(b.db.users)||!b.gw||!b.db.secrets)throw new E('BAD_BACKUP','Not a valid backup file');
+  db.replaceAll(b.db);app.gw.s.replaceAll(b.gw);app.secrets=db.d.secrets;app.gw.secret=app.secrets.hook;app.audit(u.loginId,'backup.restore',{})};
+ app.seed=(s={})=>{if(db.d.settings)return;const n=s.students??30;
+  db.d.settings={semesterCode:'FALL-2026',semesterName:'Fall 2026',startDate:'2026-08-18',endDate:'2026-12-20',dueDate:'2026-09-05',lateFee:{type:'perday',amount:100,cap:3000,graceDays:0}};
+  [['R1','Gulshan-e-Iqbal',32000],['R2','North Nazimabad',36000],['R3','Clifton / DHA',40000],['R4','Saddar / PECHS',34000],['R5','Malir / Landhi',26000]].forEach(([code,name,fee],i)=>
+   db.insert('routes',{code,name,fee,active:true,feeVersion:1,stops:['First','Middle','Last'].map((x,j)=>({id:code+'-S'+(j+1),name:name+' '+x+' Stop',pickupTime:`0${6+j}:${String(10+i*5).padStart(2,'0')}`}))}));
+  const R=c=>db.find('routes',r=>r.code===c).id;
+  [['B-01','R1'],['B-02','R1'],['B-03','R2'],['B-04','R3'],['B-05','R4'],['B-06','R5']].forEach(([number,c])=>db.insert('buses',{number,routeId:R(c),capacity:50}));
+  app.auth.make('admin','Admin@123',{role:'office',name:'Transport Office'});
+  ['staff01','staff02','staff03'].forEach(id=>app.auth.make(id,'Staff@123',{role:'staff',name:'Bus staff '+id.slice(-2)}));
+  for(let i=1;i<=n;i++)app.auth.make('24K-'+TF.pad(i,4),'Student@123',{role:'student',name:'Student '+i,email:`k24${TF.pad(i,4)}@nu.edu.pk`,phone:''});
+  db.save()};
+ app.seedPaid=async()=>{if(db.d.seeded||!db.d.settings)return;db.d.seeded=1;app.clock.set(TF.date('2026-09-01')+36e6);
+  const C=app.catalog;
+  for(const[i,code]of[[1,'R1'],[3,'R3'],[4,'R4']]){const u=db.find('users',x=>x.loginId==='24K-'+TF.pad(i,4)),r=db.find('routes',x=>x.code===code);C.selectRoute(u,r.id,r.stops[0].id);await app.payments.pay(u,{invoiceId:C.getQuote(u).id})}
+  const u16=db.find('users',x=>x.loginId==='24K-0016'),r1=db.find('routes',x=>x.code==='R1');C.selectRoute(u16,r1.id,r1.stops[1].id);
+  app.clock.clear();db.save()};
+ return app};
+})(globalThis.TF=globalThis.TF||{});
+
+// Presentation layer: one small file, three role views. Calls services only; never edits data directly.
+(function(TF){
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';'),rs=n=>'Rs '+Number(n).toLocaleString('en-US'),$=id=>document.getElementById(id);
+const IN=['processing','pending_confirmation'];let app,user=null,role='student',note='',res=null,cq=null;
+const root=document.getElementById('app');
+const guard=async f=>{note='';try{await f()}catch(e){note=e.message}render()};
+const dl=(name,text,type)=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click()};
+const A={
+ role:b=>{role=b.dataset.v;render()},
+ login:()=>guard(()=>{user=app.auth.login(role,$('id').value,$('pw').value)}),
+ logout:()=>{user=null;res=null;cq=null;render()},
+ choose:()=>guard(()=>{const[r,s]=$('rs').value.split('|');app.catalog.selectRoute(user,r,s)}),
+ pay:()=>guard(async()=>{const r=await app.payments.pay(user,{invoiceId:app.catalog.getQuote(user).id,mode:$('mode').value});if(r.outcome==='pending')note='Awaiting confirmation: do not pay again.'}),
+ quote:()=>guard(()=>{const[r,s]=$('rs').value.split('|');cq=app.passes.changes.quote(user,r,s)}),
+ confirm:()=>guard(async()=>{const o=app.passes.changes.request(user,cq.routeId,cq.stopId);if(o.invoice)await app.payments.pay(user,{invoiceId:o.invoice.id});cq=null}),
+ check:()=>guard(()=>{res=app.passes.validate($('tok').value.trim(),$('bus').value,user)}),
+ verify:()=>guard(()=>app.db.filter('payments',p=>p.status==='succeeded'&&!p.verifiedAt).forEach(p=>app.payments.verify(user,p.id))),
+ credit:b=>guard(()=>app.payments.processRefundRequest(user,b.dataset.v)),
+ show:()=>render(),
+ csv:()=>dl('roster.csv',TF.csv([['Roll','Name','Status','Pass'],...app.reports.roster($('rr').value).map(r=>[r.rollNo,r.name,r.status,r.pass])]),'text/csv'),
+ backup:()=>guard(()=>dl('backup-'+TF.fmt(app.now())+'.json',app.exportBackup(user),'application/json')),
+ reset:()=>{if(app.ls){app.ls.removeItem('tfps.db.v1');app.ls.removeItem('tfps.gateway.v1')}location.reload()}};
+function stopSelect(e){return`<select id=rs>${app.db.filter('routes',r=>r.active).map(r=>`<optgroup label="${esc(r.code+' '+r.name+' - '+rs(r.fee))}">${r.stops.map(s=>`<option value="${r.id}|${s.id}" ${e&&e.stopId===s.id?'selected':''}>${esc(s.name)} (${s.pickupTime})</option>`).join('')}</optgroup>`).join('')}</select>`}
+function login(){return`<div class=card><h2>Campus Transport Fees</h2><p>${['student','office','staff'].map(r=>`<button data-a=role data-v=${r} class="${r===role?'on':''}">${r}</button>`).join(' ')}</p>
+ <input id=id placeholder="Roll no (24K-0001) / staff ID"><input id=pw type=password placeholder=Password><button data-a=login>Sign in</button>
+ <p class=hint>Demo: 24K-0016 / Student@123 · admin / Admin@123 · staff01 / Staff@123. Payments are simulated (sandbox).</p><button data-a=reset class=link>Reset demo data</button></div>`}
+function student(){const db=app.db,e=app.catalog.enrollment(user);let h=`<h3>${esc(user.name)} · ${esc(user.loginId)}</h3>`;
+ if(!e||e.status!=='active'){h+=`<p>Route and stop: ${stopSelect(e)} <button data-a=choose>Save</button></p>`;
+  if(e&&e.status==='unpaid'){const p=app.catalog.preview(user),pend=db.find('payments',x=>x.studentId===user.id&&IN.includes(x.status));
+   h+=`<div class=card><b>${esc(p.route)}</b><br>Fee ${rs(p.baseFee)} · Late fee ${rs(p.lateFee)} · <b>Total ${rs(p.total)}</b><br><small>${esc(p.rule)} Due ${esc(db.d.settings.dueDate)}.</small></div>`;
+   h+=pend?`<p class=warn>Payment ${esc(pend.status.replace('_',' '))}: do not pay again.</p>`:`<p>Sandbox behaviour: <select id=mode>${['success','timeout_capture','timeout_reverse','lost','decline'].map(m=>`<option>${m}</option>`).join('')}</select> <button data-a=pay>Pay ${rs(p.total)}</button></p>`}}
+ else{const p=db.find('passes',x=>x.studentId===user.id&&x.status==='active');
+  h+=`<div class=card><b>Fee paid</b> · ${esc(db.get('routes',e.routeId).code)}<br>Pass ${esc(p.serial)} valid until ${TF.fmt(p.validTo)}<br><textarea readonly rows=3>${esc(p.token)}</textarea></div>
+  <h4>Change route</h4><p>${stopSelect(e)} <button data-a=quote>Calculate</button></p>`;
+  if(cq)h+=`<div class=card>${cq.remainingDays}/${cq.totalDays} days left · credit ${rs(cq.credit)} · new route ${rs(cq.charge)} · <b>${cq.difference>0?'You pay '+rs(cq.difference):'Refund '+rs(-cq.difference)}</b> <button data-a=confirm>Confirm</button></div>`}
+ const ps=db.filter('payments',p=>p.studentId===user.id).reverse();
+ return h+`<h4>History</h4><table>${ps.map(p=>`<tr><td>${esc(p.no)}</td><td>${rs(p.amount)}</td><td>${esc(p.status)}</td></tr>`).join('')||'<tr><td>No payments yet</td></tr>'}</table><small>Wallet: ${rs(app.gw.balance(user.loginId))}</small>`}
+function office(){const R=app.reports,s=R.summary(),db=app.db,rid=($('rr')||{}).value||db.col('routes')[0].id;
+ return`<h3>Transport office</h3><div class=stats><div>Collected<b>${rs(s.net)}</b></div><div>Paid<b>${s.paid}/${s.enrolled}</b></div><div>Awaiting<b>${s.awaiting}</b></div><div>Refund requests<b>${s.refundRequests}</b></div></div>
+ <p><button data-a=verify>Verify all payments</button> <button data-a=backup>Download backup</button></p>
+ <h4>Route list</h4><p><select id=rr>${db.col('routes').map(r=>`<option value=${r.id} ${r.id===rid?'selected':''}>${esc(r.code+' '+r.name)}</option>`).join('')}</select> <button data-a=show>Show</button> <button data-a=csv>Export CSV</button></p>
+ <table>${R.roster(rid).map(r=>`<tr><td>${esc(r.rollNo)}</td><td>${esc(r.name)}</td><td>${r.status}</td><td>${esc(r.pass)}</td></tr>`).join('')}</table>
+ <h4>Defaulters</h4><table>${R.defaulters().map(d=>`<tr><td>${esc(d.rollNo)}</td><td>${esc(d.route)}</td><td>${rs(d.fee+d.lateFee)}</td></tr>`).join('')||'<tr><td>None</td></tr>'}</table>
+ <h4>Refund requests</h4><table>${db.filter('refundRequests',r=>r.status==='pending').map(r=>`<tr><td>${rs(r.amount)}</td><td>${esc(r.reason)}</td><td><button data-a=credit data-v=${r.id}>Pay out</button></td></tr>`).join('')||'<tr><td>None</td></tr>'}</table>`}
+function staff(){const bs=app.db.col('buses');
+ return`<h3>Check a pass</h3><p><select id=bus>${bs.map(b=>`<option value=${b.id}>${esc(b.number)} (${esc(app.db.get('routes',b.routeId).code)})</option>`).join('')}</select></p><p><textarea id=tok rows=3 placeholder="Paste pass code TFP1...."></textarea></p><button data-a=check>Check pass</button>`
+ +(res?`<div class="result ${res.valid?'good':'bad'}"><b>${res.valid?'VALID':'NOT VALID'}</b> ${esc(res.reason)}${res.valid?'<br>'+esc(res.pass.roll):''}</div>`:'')}
+function render(){const nav=user?`<div class=nav>Signed in as ${esc(user.loginId)} <button data-a=logout class=link>Sign out</button></div>`:'';
+ root.innerHTML=nav+(user?{student,office,staff}[user.role]():login())+(note?`<p class=note>${esc(note)}</p>`:'')}
+TF.start=async()=>{app=TF.createApp();app.seed();await app.seedPaid();root.addEventListener('click',e=>{const b=e.target.closest('[data-a]');if(b&&A[b.dataset.a])A[b.dataset.a](b)});render();
+ let last='';setInterval(()=>{app.tick();const s=JSON.stringify(app.db.col('payments').map(p=>p.status));if(s!==last){last=s;if(user)render()}},2000)};
+})(globalThis.TF=globalThis.TF||{});
+
+TF.start();
+</script></body></html>
